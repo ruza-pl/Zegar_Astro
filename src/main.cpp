@@ -68,6 +68,10 @@ unsigned long lastMqttReconnectAttempt = 0;
 String mqttStateTopic;
 String mqttModeStateTopic;
 String mqttModeCmdTopic;
+String mqttOsrStateTopic;
+String mqttOsrCmdTopic;
+String mqttOssStateTopic;
+String mqttOssCmdTopic;
 String mqttSunriseTopic;
 String mqttSunsetTopic;
 String mqttUptimeTopic;
@@ -179,10 +183,14 @@ void loadSettings() {
   String prt = preferences.getString("mqtt_prt", "1883");
   String usr = preferences.getString("mqtt_usr", "");
   String pwd = preferences.getString("mqtt_pwd", "");
-  strncpy(mqtt_server, srv.c_str(), sizeof(mqtt_server));
-  strncpy(mqtt_port, prt.c_str(), sizeof(mqtt_port));
-  strncpy(mqtt_user, usr.c_str(), sizeof(mqtt_user));
-  strncpy(mqtt_pass, pwd.c_str(), sizeof(mqtt_pass));
+  strncpy(mqtt_server, srv.c_str(), sizeof(mqtt_server) - 1);
+  mqtt_server[sizeof(mqtt_server) - 1] = '\0';
+  strncpy(mqtt_port, prt.c_str(), sizeof(mqtt_port) - 1);
+  mqtt_port[sizeof(mqtt_port) - 1] = '\0';
+  strncpy(mqtt_user, usr.c_str(), sizeof(mqtt_user) - 1);
+  mqtt_user[sizeof(mqtt_user) - 1] = '\0';
+  strncpy(mqtt_pass, pwd.c_str(), sizeof(mqtt_pass) - 1);
+  mqtt_pass[sizeof(mqtt_pass) - 1] = '\0';
 
   // Odtwarzanie czasu po restarcie (w przypadku braku dostępu do serwera NTP)
   int64_t lastTime = preferences.getLong64("lastTime", 0);
@@ -242,7 +250,7 @@ void updateRelayState() {
     currentSunset = ss;
 
     int cur = tinfo_utc.tm_hour * 60 + tinfo_utc.tm_min;
-    bool isNight = (sr < ss) ? (cur < sr || cur > ss) : (cur > ss || cur < sr);
+    bool isNight = (sr < ss) ? (cur < sr || cur > ss) : (cur > ss && cur < sr);
     desiredState = (invertOutput ? !isNight : isNight) ? HIGH : LOW;
   }
 
@@ -266,6 +274,13 @@ void publishMqttState() {
   if (currentMode == 1) modeStr = "ON";
   else if (currentMode == 2) modeStr = "OFF";
   mqttClient.publish(mqttModeStateTopic.c_str(), modeStr, true);
+
+  // Publikuj aktualne offsety (dla HA Number)
+  char offsetBuf[12];
+  snprintf(offsetBuf, sizeof(offsetBuf), "%d", offsetSunrise);
+  mqttClient.publish(mqttOsrStateTopic.c_str(), offsetBuf, true);
+  snprintf(offsetBuf, sizeof(offsetBuf), "%d", offsetSunset);
+  mqttClient.publish(mqttOssStateTopic.c_str(), offsetBuf, true);
 
   // Publikuj Czas wschodu i zachodu
   if (currentSunrise >= 0 && currentSunset >= 0 && time(nullptr) > 1000000000l) {
@@ -345,16 +360,54 @@ void publishAutoDiscovery() {
     mqttRssiTopic.c_str(), mqttAvailabilityTopic.c_str(), mac.c_str(), dev.c_str()
   );
   mqttClient.publish(("homeassistant/sensor/astro_" + mac + "/rssi/config").c_str(), buffer, true);
+
+  // 7. Offset wschodu (Number - konfiguracja)
+  snprintf(buffer, sizeof(buffer),
+    "{\"name\":\"Offset wschód\",\"state_topic\":\"%s\",\"command_topic\":\"%s\",\"availability_topic\":\"%s\",\"min\":-180,\"max\":180,\"step\":1,\"mode\":\"box\",\"unit_of_measurement\":\"min\",\"entity_category\":\"config\",\"unique_id\":\"%s_osr\",\"icon\":\"mdi:weather-sunset-up\",%s}",
+    mqttOsrStateTopic.c_str(), mqttOsrCmdTopic.c_str(), mqttAvailabilityTopic.c_str(), mac.c_str(), dev.c_str()
+  );
+  mqttClient.publish(("homeassistant/number/astro_" + mac + "/offset_sunrise/config").c_str(), buffer, true);
+
+  // 8. Offset zachodu (Number - konfiguracja)
+  snprintf(buffer, sizeof(buffer),
+    "{\"name\":\"Offset zachód\",\"state_topic\":\"%s\",\"command_topic\":\"%s\",\"availability_topic\":\"%s\",\"min\":-180,\"max\":180,\"step\":1,\"mode\":\"box\",\"unit_of_measurement\":\"min\",\"entity_category\":\"config\",\"unique_id\":\"%s_oss\",\"icon\":\"mdi:weather-sunset-down\",%s}",
+    mqttOssStateTopic.c_str(), mqttOssCmdTopic.c_str(), mqttAvailabilityTopic.c_str(), mac.c_str(), dev.c_str()
+  );
+  mqttClient.publish(("homeassistant/number/astro_" + mac + "/offset_sunset/config").c_str(), buffer, true);
+}
+
+static void applyOffsetFromMqtt(int& targetOffset, const char* nvsKey, const String& msg) {
+  char* endptr = nullptr;
+  long parsed = strtol(msg.c_str(), &endptr, 10);
+  if (endptr == msg.c_str() || *endptr != '\0') return;
+
+  int val = constrain((int)parsed, -180, 180);
+  if (targetOffset != val) {
+    targetOffset = val;
+    if (preferences.begin("astro", false)) {
+      preferences.putInt(nvsKey, targetOffset);
+      preferences.end();
+    }
+    updateRelayState();
+    publishMqttState();
+  }
 }
 
 void mqttCallback(char* topic, byte* payload, unsigned int length) {
   String msg;
+  msg.reserve(length);
   for (unsigned int i = 0; i < length; i++) msg += (char)payload[i];
-  
-  if (String(topic) == mqttModeCmdTopic) {
+  msg.trim();
+
+  String topicStr(topic);
+  if (topicStr == mqttModeCmdTopic) {
     if (msg == "AUTO") changeMode(0);
     else if (msg == "ON") changeMode(1);
     else if (msg == "OFF") changeMode(2);
+  } else if (topicStr == mqttOsrCmdTopic) {
+    applyOffsetFromMqtt(offsetSunrise, "osr", msg);
+  } else if (topicStr == mqttOssCmdTopic) {
+    applyOffsetFromMqtt(offsetSunset, "oss", msg);
   }
 }
 
@@ -367,11 +420,15 @@ void handleMQTT() {
       if (Serial) Serial.println("Próba połączenia z MQTT...");
       
       String clientId = "ZegarAstro-" + String(ESP.getEfuseMac(), HEX);
+      const char* userPtr = (mqtt_user[0] != '\0') ? mqtt_user : nullptr;
+      const char* passPtr = (mqtt_pass[0] != '\0') ? mqtt_pass : nullptr;
       // Konfiguracja LWT w przypadku utraty zasilania/połączenia
-      if (mqttClient.connect(clientId.c_str(), mqtt_user, mqtt_pass, mqttAvailabilityTopic.c_str(), 0, true, "offline")) {
+      if (mqttClient.connect(clientId.c_str(), userPtr, passPtr, mqttAvailabilityTopic.c_str(), 0, true, "offline")) {
         if (Serial) Serial.println("Połączono z MQTT");
         publishAutoDiscovery();
         mqttClient.subscribe(mqttModeCmdTopic.c_str());
+        mqttClient.subscribe(mqttOsrCmdTopic.c_str());
+        mqttClient.subscribe(mqttOssCmdTopic.c_str());
         publishMqttState();
         mqttClient.publish(mqttAvailabilityTopic.c_str(), "online", true); // Raportuj powrót online
       }
@@ -588,12 +645,15 @@ void handleRoot() {
 }
 
 void changeMode(int m) {
-  if (currentMode != m) {
+  bool modeChanged = (currentMode != m);
+  if (modeChanged) {
     currentMode = m;
     settingsDirty = true; // Oznacz ustawienia jako "brudne", ale nie zapisuj od razu
-    publishMqttState();
   }
   updateRelayState();
+  if (modeChanged) {
+    publishMqttState();
+  }
 }
 
 void setupWebServer() {
@@ -617,6 +677,7 @@ void setupWebServer() {
     preferences.putInt("osr", offsetSunrise); preferences.putInt("oss", offsetSunset);
     preferences.putBool("inv", invertOutput); preferences.end();
     updateRelayState();
+    publishMqttState();
     server.sendHeader("Location", "/"); server.send(303);
   });
 
@@ -641,7 +702,11 @@ void setupWebServer() {
 
     if (mqttClient.connected()) mqttClient.disconnect();
     // Jeśli ustawiono adres serwera i włączono MQTT, nadpisz i spróbuj połączyć (handleMQTT zrobi resztę)
-    if (mqtt_enabled && mqtt_server[0] != '\0') mqttClient.setServer(mqtt_server, atoi(mqtt_port));
+    if (mqtt_enabled && mqtt_server[0] != '\0') {
+      mqttClient.setServer(mqtt_server, atoi(mqtt_port));
+      mqttClient.setCallback(mqttCallback);
+      lastMqttReconnectAttempt = 0;
+    }
 
     server.sendHeader("Location", "/"); server.send(303);
   });
@@ -812,6 +877,10 @@ void setup() {
   mqttStateTopic = "zegar_astro/" + mac + "/state";
   mqttModeStateTopic = "zegar_astro/" + mac + "/mode/state";
   mqttModeCmdTopic = "zegar_astro/" + mac + "/mode/cmd";
+  mqttOsrStateTopic = "zegar_astro/" + mac + "/offset_sunrise/state";
+  mqttOsrCmdTopic = "zegar_astro/" + mac + "/offset_sunrise/cmd";
+  mqttOssStateTopic = "zegar_astro/" + mac + "/offset_sunset/state";
+  mqttOssCmdTopic = "zegar_astro/" + mac + "/offset_sunset/cmd";
   mqttSunriseTopic = "zegar_astro/" + mac + "/sunrise";
   mqttSunsetTopic = "zegar_astro/" + mac + "/sunset";
   mqttUptimeTopic = "zegar_astro/" + mac + "/uptime";
@@ -820,6 +889,8 @@ void setup() {
 
   // Zwiększenie bufora MQTT musi być wykonane ZAWSZE na starcie! (Dla Auto-Discovery 256 bajtów to za mało)
   mqttClient.setBufferSize(1024);
+  mqttClient.setSocketTimeout(5);
+  mqttClient.setCallback(mqttCallback);
 
   loadSettings();
 
@@ -851,7 +922,12 @@ void setup() {
 
   // Konfiguracja sprzętowego Watchdoga (15 sekund timeout)
   // Jeśli pętla loop() zawiesi się na dłużej, urządzenie zostanie automatycznie zrestartowane.
-  esp_task_wdt_init(15, true); // Włącz panic on timeout
+  esp_task_wdt_config_t wdt_config = {
+      .timeout_ms = 15000,
+      .idle_core_mask = (1 << portNUM_PROCESSORS) - 1,
+      .trigger_panic = true
+  };
+  esp_task_wdt_init(&wdt_config); // Włącz panic on timeout
   esp_task_wdt_add(NULL);      // Dodaj bieżący task (loop) do watchdoga
 
   setupWebServer();
@@ -939,7 +1015,7 @@ void loop() {
   }
 
   // Sprawdzenie, czy flaga czasu z NVS może zostać wyczyszczona
-  if (g_timeIsFromNVS && sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
+  if (g_timeIsFromNVS && esp_sntp_get_sync_status() == SNTP_SYNC_STATUS_COMPLETED) {
     g_timeIsFromNVS = false;
     updateRelayState(); // Przelicz przekaźnik ponownie, bo uzyskaliśmy najwyższą precyzję z NTP
     if (Serial) Serial.println("Czas zsynchronizowany z NTP, flaga czasu z NVS wyczyszczona.");
@@ -948,9 +1024,11 @@ void loop() {
   // 2. Monitorowanie pamięci RAM i prewencyjny restart w razie fragmentacji
   if (cm - lastHeapCheck > 86400000UL) { // Raz na dobę
     lastHeapCheck = cm;
-    if (Serial) Serial.printf("HEAP CHECK: Wolna pamięć: %u bajtów\n", ESP.getFreeHeap());
-    if (ESP.getFreeHeap() < 10000) { // Jeśli poniżej 10KB
-      if (Serial) Serial.println("Krytycznie niski poziom pamięci, restartuję urządzenie...");
+    uint32_t freeHeap = ESP.getFreeHeap();
+    uint32_t maxAlloc = ESP.getMaxAllocHeap();
+    if (Serial) Serial.printf("HEAP CHECK: Wolna pamięć: %u B, Max blok: %u B\n", freeHeap, maxAlloc);
+    if (freeHeap < 10000 || maxAlloc < 4096) { // Niski poziom RAM lub silna fragmentacja
+      if (Serial) Serial.println("Krytycznie niski poziom pamięci lub fragmentacja, restartuję urządzenie...");
       safeRestart(); // Zapisz czas i zrób bezpieczny restart
     }
   }
@@ -1010,10 +1088,10 @@ void loop() {
         isWifiDisconnected = true;
         reconnectAttempts = 0; // Zresetuj licznik przy pierwszym wykryciu rozłączenia
       }
-      // Próbuj połączyć ponownie tylko przy twardym rozłączeniu, ale z ograniczeniem prób, aby uniknąć pętli
-      if (WiFi.status() == WL_DISCONNECTED) {
+      // Próbuj połączyć ponownie przy rozłączeniu (niezależnie od kodu błędu), ale z ograniczeniem prób, aby uniknąć pętli
+      if (WiFi.status() != WL_IDLE_STATUS) {
         if (reconnectAttempts < 10) {
-          if (Serial) Serial.printf("Próba ponownego połączenia z WiFi, próba #%d...\n", reconnectAttempts + 1);
+          if (Serial) Serial.printf("Próba ponownego połączenia z WiFi (status=%d), próba #%d...\n", WiFi.status(), reconnectAttempts + 1);
           WiFi.reconnect();
           reconnectAttempts++;
         } else {
@@ -1039,6 +1117,10 @@ void loop() {
         apMode = false;
         ticker.detach();
         digitalWrite(LED_PIN, HIGH);
+        if (WiFi.status() != WL_CONNECTED) {
+          WiFi.mode(WIFI_STA);
+          WiFi.begin();
+        }
         // Zresetuj timer, aby kolejna próba była za 24h
         wifiDisconnectStartTime = millis();
         lastRadioResetTime = millis();

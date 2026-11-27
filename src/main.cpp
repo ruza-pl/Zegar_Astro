@@ -14,6 +14,8 @@
 #include <esp_timer.h> // Do precyzyjnego liczenia uptime (odporne na przepełnienie po 49 dniach)
 #include <inttypes.h> // Do przenośnego formatowania uint32_t
 #include <PubSubClient.h> // Do obsługi MQTT
+#include <WiFiClientSecure.h>
+#include <HTTPClient.h>
 #include "html_templates.h"
 
 // --- BEZPIECZEŃSTWO ---
@@ -77,6 +79,12 @@ String mqttSunsetTopic;
 String mqttUptimeTopic;
 String mqttAvailabilityTopic;
 String mqttRssiTopic;
+String mqttUpdateTopic;
+
+// Monitorowanie aktualizacji na GitHubie
+int latestGithubBuild = BUILD_NUMBER;
+unsigned long lastGithubCheck = 0;
+bool initialGithubCheckDone = false;
 
 // Timery
 unsigned long lastCheckTime = 0;
@@ -312,12 +320,22 @@ void publishMqttState() {
   char rssiBuf[16];
   snprintf(rssiBuf, sizeof(rssiBuf), "%d", WiFi.RSSI());
   mqttClient.publish(mqttRssiTopic.c_str(), rssiBuf, true);
+
+  // Publikuj wersję firmware i status aktualizacji (dla HA Update)
+  char updBuf[256];
+  snprintf(updBuf, sizeof(updBuf),
+    "{\"installed_version\":\"%s.%d\",\"latest_version\":\"%s.%d\",\"release_url\":\"https://github.com/ruza-pl/Zegar_Astro\"}",
+    APP_VERSION, BUILD_NUMBER, APP_VERSION, latestGithubBuild
+  );
+  mqttClient.publish(mqttUpdateTopic.c_str(), updBuf, true);
 }
 
 void publishAutoDiscovery() {
   char buffer[800];
   String mac = String(ESP.getEfuseMac(), HEX);
-  String dev = "\"device\":{\"identifiers\":[\"" + mac + "\"],\"name\":\"Zegar Astro\",\"model\":\"Zegar Astro ESP32-C3\",\"manufacturer\":\"PR\"}";
+  char verBuf[24];
+  snprintf(verBuf, sizeof(verBuf), "%s.%d", APP_VERSION, BUILD_NUMBER);
+  String dev = "\"device\":{\"identifiers\":[\"" + mac + "\"],\"name\":\"Zegar Astro\",\"model\":\"Zegar Astro ESP32-C3\",\"manufacturer\":\"PR\",\"sw_version\":\"" + String(verBuf) + "\"}";
   
   // 1. Zgłoszenie encji Binary Sensor (Status Przekaźnika)
   snprintf(buffer, sizeof(buffer),
@@ -374,6 +392,43 @@ void publishAutoDiscovery() {
     mqttOssStateTopic.c_str(), mqttOssCmdTopic.c_str(), mqttAvailabilityTopic.c_str(), mac.c_str(), dev.c_str()
   );
   mqttClient.publish(("homeassistant/number/astro_" + mac + "/offset_sunset/config").c_str(), buffer, true);
+
+  // 9. Aktualizacje Firmware (Update)
+  snprintf(buffer, sizeof(buffer),
+    "{\"name\":\"Oprogramowanie\",\"state_topic\":\"%s\",\"availability_topic\":\"%s\",\"device_class\":\"firmware\",\"unique_id\":\"%s_fw\",%s}",
+    mqttUpdateTopic.c_str(), mqttAvailabilityTopic.c_str(), mac.c_str(), dev.c_str()
+  );
+  mqttClient.publish(("homeassistant/update/astro_" + mac + "/firmware/config").c_str(), buffer, true);
+}
+
+void checkGithubUpdate() {
+  if (WiFi.status() != WL_CONNECTED) return;
+  if (ESP.getMaxAllocHeap() < 45000) return; // Zostaw zapas RAM na handshake TLS
+
+  esp_task_wdt_reset();
+  WiFiClientSecure client;
+  client.setInsecure();
+  client.setTimeout(5);
+
+  HTTPClient http;
+  http.setTimeout(5000);
+  if (http.begin(client, "https://raw.githubusercontent.com/ruza-pl/Zegar_Astro/main/build_number.txt")) {
+    int code = http.GET();
+    if (code == HTTP_CODE_OK) {
+      String body = http.getString();
+      body.trim();
+      char* endptr = nullptr;
+      long parsed = strtol(body.c_str(), &endptr, 10);
+      if (endptr != body.c_str() && *endptr == '\0' && parsed > 0) {
+        if ((int)parsed != latestGithubBuild) {
+          latestGithubBuild = (int)parsed;
+          publishMqttState();
+        }
+      }
+    }
+    http.end();
+  }
+  esp_task_wdt_reset();
 }
 
 static void applyOffsetFromMqtt(int& targetOffset, const char* nvsKey, const String& msg) {
@@ -886,6 +941,7 @@ void setup() {
   mqttUptimeTopic = "zegar_astro/" + mac + "/uptime";
   mqttAvailabilityTopic = "zegar_astro/" + mac + "/availability";
   mqttRssiTopic = "zegar_astro/" + mac + "/rssi";
+  mqttUpdateTopic = "zegar_astro/" + mac + "/update";
 
   // Zwiększenie bufora MQTT musi być wykonane ZAWSZE na starcie! (Dla Auto-Discovery 256 bajtów to za mało)
   mqttClient.setBufferSize(1024);
@@ -1147,5 +1203,14 @@ void loop() {
     updateRelayState(); 
     publishMqttState(); // Rozgłaszaj wszystkie stany regularnie (heartbeat + aktualizacja uptime)
     lastCheckTime = cm; 
+  }
+
+  // Sprawdzanie nowej wersji na GitHubie (15s po starcie i następnie co 24h)
+  if (WiFi.status() == WL_CONNECTED) {
+    if ((!initialGithubCheckDone && cm > 15000) || (cm - lastGithubCheck > 86400000UL)) {
+      initialGithubCheckDone = true;
+      lastGithubCheck = cm;
+      checkGithubUpdate();
+    }
   }
 }

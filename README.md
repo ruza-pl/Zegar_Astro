@@ -89,6 +89,7 @@ Po włączeniu MQTT w panelu WWW i podaniu danych brokera, zegar automatycznie r
 * **Wschód Słońca** / **Zachód Słońca** (`sensor`) - wyliczone godziny z uwzględnieniem offsetów i strefy czasowej.
 * **Czas Pracy** (`sensor`) - czas pracy urządzenia od ostatniego uruchomienia (uptime w sekundach).
 * **Sygnał Wi-Fi** (`sensor`, diagnostyka) - poziom sygnału RSSI w `dBm`.
+* **Oprogramowanie** (`update`) - raportowanie zainstalowanej wersji firmware (`sw_version`) oraz automatyczne sprawdzanie dostępności nowej wersji na GitHubie (co 24 h).
 
 ## 🛠️ Zastosowane Technologie
 * **Framework:** Arduino core for ESP32

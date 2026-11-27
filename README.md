@@ -10,13 +10,14 @@ Inteligentny zegar astronomiczny oparty na mikrokontrolerze **ESP32-C3**, steruj
 * 📱 **Nowoczesny Web UI (Dark Mode):** Responsywny, ciemny interfejs użytkownika zoptymalizowany pod urządzenia mobilne i komputery.
 * 🔄 **Aktualizacje OTA (Over-The-Air):** Bezpieczne wgrywanie nowego oprogramowania (`.bin`) bezpośrednio przez przeglądarkę internetową, z pełną obsługą błędów i przerwanych połączeń.
 * ⏱️ **Kuloodporny Czas (NTP + NVS):** Synchronizacja czasu przez NTP. Jako zabezpieczenie przed brakiem internetu po restarcie, urządzenie zapisuje czas w pamięci NVS. Projekt w 100% używa typu 64-bitowego (odporność na błąd roku 2038 - Y2038).
+* 🏠 **Integracja z Home Assistant (MQTT):** Automatyczne wykrywanie urządzenia (MQTT Auto-Discovery) wraz z dwukierunkowym sterowaniem trybem pracy i offsetami.
 
 ## 🛡️ Niezawodność i Systemy Failsafe
 Zegar został zaprojektowany z myślą o bezawaryjnej pracy ciągłej przez dekady. Wyposażono go w zaawansowane mechanizmy chroniące przed typowymi dla systemów wbudowanych problemami:
 * **Ochrona NVS (Anty-Bootloop):** W przypadku uszkodzenia struktury pamięci flash, zegar próbuje ją awaryjnie sformatować. Jeśli uszkodzenie jest fizyczne/trwałe, urządzenie nie wpada w nieskończoną pętlę restartów. Automatycznie ładuje bezpieczne wartości domyślne do pamięci RAM i podejmuje normalną pracę do czasu wyłączenia zasilania.
 * **Sprzętowy Watchdog (WDT):** Monitoruje pętlę główną. W przypadku zawieszenia programu powyżej 15 sekund wymusza twardy reset mikrokontrolera. Jest dynamicznie pauzowany podczas procesów blokujących (np. wgrywanie OTA, Portal Wi-Fi), aby zapobiec błędnym restartom.
 * **Shutdown Handler (Bezpieczny stan wyjścia):** Wykorzystanie natywnego API systemu ESP-IDF do zarejestrowania procedury ratunkowej. W razie krytycznego błędu (Panic) lub sprzętowego restartu, procesor przed odcięciem zasilania natychmiast przełącza przekaźnik w bezpieczny stan niski (LOW).
-* **Ochrona pamięci (OOM Failsafe):** System monitoruje wolną pamięć RAM co 24 godziny. Przy skrajnej fragmentacji (poniżej 10 KB wolnego) wykonuje prewencyjny, bezpieczny restart (z zachowaniem stanów). Dodatkowo, co 30 dni dyskretnie restartowany jest sam proces serwera WWW.
+* **Ochrona pamięci (OOM Failsafe):** System monitoruje wolną pamięć RAM oraz jej fragmentację co 24 godziny. Przy niskim poziomie pamięci (poniżej 10 KB wolnego RAM lub największy ciągły blok poniżej 4 KB) wykonuje prewencyjny, bezpieczny restart (z zachowaniem stanów). Dodatkowo, co 30 dni dyskretnie restartowany jest sam proces serwera WWW.
 * **Niezawodność sieci Wi-Fi:** Zegar używa inteligentnego algorytmu ponownych połączeń (max 10 szybkich prób, by nie zablokować domowego routera spamem). Po 10 minutach braku połączenia resetuje sprzętowo własne radio Wi-Fi. Po 24 godzinach automatycznie uruchamia ratunkowy Captive Portal dla użytkownika.
 * **Podtrzymanie działania bez internetu:** Czas operacyjny jest cyklicznie backupowany do pamięci NVS. Jeśli po zaniku zasilania domowe Wi-Fi lub serwery NTP będą niedostępne, urządzenie odtworzy ostatni znany czas (dodając offset na start) i będzie bez przerw kontynuować harmonogram astronomiczny.
 * **Zabezpieczenie transferu OTA:** Zerwane połączenie z przeglądarką w trakcie wgrywania oprogramowania (Upload Abort) jest poprawnie przechwytywane. Urządzenie usuwa "resztki" pliku, zamyka zapis, przywraca zabezpieczenie Watchdoga i wraca do normalnej pracy bez zawieszania systemu.
@@ -77,7 +78,17 @@ Zegar udostępnia proste API umożliwiające szybką integrację z systemami Sma
 * `/api/on` - Wymusza stan wysoki
 * `/api/off` - Wymusza stan niski
 * `/api/auto` - Wraca do trybu automatycznego (Astro)
-* `/api/status` - Zwraca status urządzenia w formacie JSON (pamięć, uptime, status wifi/ntp, obecny tryb)
+* `/api/status` - Zwraca status urządzenia w formacie JSON (pamięć, uptime, status wifi/ntp, obecny tryb, status MQTT)
+
+## 🏠 Integracja z Home Assistant (MQTT Auto-Discovery)
+Po włączeniu MQTT w panelu WWW i podaniu danych brokera, zegar automatycznie rejestruje się w Home Assistant (z obsługą LWT `online`/`offline`) i wystawia następujące encje:
+* **Przekaźnik** (`binary_sensor`) - aktualny stan fizyczny wyjścia (`ON`/`OFF`).
+* **Tryb Pracy** (`select`) - dwukierunkowy wybór trybu: `AUTO`, `ON`, `OFF`.
+* **Offset wschód** (`number`, konfiguracja) - dwukierunkowa korekta czasu wschodu słońca w zakresie od `-180` do `180` min.
+* **Offset zachód** (`number`, konfiguracja) - dwukierunkowa korekta czasu zachodu słońca w zakresie od `-180` do `180` min.
+* **Wschód Słońca** / **Zachód Słońca** (`sensor`) - wyliczone godziny z uwzględnieniem offsetów i strefy czasowej.
+* **Czas Pracy** (`sensor`) - czas pracy urządzenia od ostatniego uruchomienia (uptime w sekundach).
+* **Sygnał Wi-Fi** (`sensor`, diagnostyka) - poziom sygnału RSSI w `dBm`.
 
 ## 🛠️ Zastosowane Technologie
 * **Framework:** Arduino core for ESP32
@@ -85,6 +96,7 @@ Zegar udostępnia proste API umożliwiające szybką integrację z systemami Sma
 * **Biblioteki:** 
   * `WiFiManager` (v2.0.17) - obsługa portalu captive
   * `Dusk2Dawn` - obliczenia matematyczne Słońca
+  * `PubSubClient` (v2.8) - obsługa komunikacji MQTT i HA Auto-Discovery
   * `Preferences` - szybki zapis/odczyt NVS
   * `WebServer` i `Update` - interfejs i OTA
 
